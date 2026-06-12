@@ -60,12 +60,20 @@ def load_texts(path: Path) -> list[str]:
     return texts
 
 
+def model_input_device(model, fallback: torch.device) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return fallback
+
+
 def evaluate(model, loader: DataLoader, device: torch.device) -> float:
     model.eval()
     losses = []
+    input_device = model_input_device(model, device)
     with torch.no_grad():
         for batch in loader:
-            batch = {key: value.to(device) for key, value in batch.items()}
+            batch = {key: value.to(input_device) for key, value in batch.items()}
             loss = model(**batch).loss
             losses.append(float(loss.detach().cpu()))
     model.train()
@@ -85,6 +93,18 @@ def main() -> None:
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--logging-steps", type=int, default=5)
+    parser.add_argument("--max-steps", type=int, default=-1)
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--lora-target-modules",
+        default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj",
+        help="Comma-separated PEFT LoRA target module suffixes.",
+    )
+    parser.add_argument("--device-map", help='Optional transformers device_map, e.g. "auto" for model-parallel LoRA.')
+    parser.add_argument("--skip-eval", action="store_true")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -121,23 +141,28 @@ def main() -> None:
         args.model,
         torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
         trust_remote_code=True,
+        low_cpu_mem_usage=True,
+        device_map=args.device_map,
     )
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
     lora_config = LoraConfig(
-        r=16,
-        lora_alpha=32,
-        lora_dropout=0.05,
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        target_modules=[name.strip() for name in args.lora_target_modules.split(",") if name.strip()],
     )
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
-    model.to(device)
+    if not args.device_map:
+        model.to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     total_update_steps = math.ceil(len(train_loader) / args.grad_accum) * args.epochs
+    if args.max_steps > 0:
+        total_update_steps = min(total_update_steps, args.max_steps)
     warmup_steps = max(1, int(total_update_steps * args.warmup_ratio))
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_update_steps)
 
@@ -163,7 +188,7 @@ def main() -> None:
         for epoch in range(1, args.epochs + 1):
             running = 0.0
             for step, batch in enumerate(train_loader, 1):
-                batch = {key: value.to(device) for key, value in batch.items()}
+                batch = {key: value.to(model_input_device(model, device)) for key, value in batch.items()}
                 loss = model(**batch).loss / args.grad_accum
                 loss.backward()
                 running += float(loss.detach().cpu()) * args.grad_accum
@@ -173,17 +198,22 @@ def main() -> None:
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     global_step += 1
-                    if global_step % 5 == 0:
+                    if global_step % args.logging_steps == 0:
                         avg_loss = running / step
                         record = {"event": "train", "epoch": epoch, "global_step": global_step, "loss": avg_loss}
                         print(record, flush=True)
                         log.write(json.dumps(record, ensure_ascii=False) + "\n")
                         log.flush()
-            val_loss = evaluate(model, val_loader, device)
-            record = {"event": "eval", "epoch": epoch, "global_step": global_step, "val_loss": val_loss}
-            print(record, flush=True)
-            log.write(json.dumps(record, ensure_ascii=False) + "\n")
-            log.flush()
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
+            if not args.skip_eval:
+                val_loss = evaluate(model, val_loader, device)
+                record = {"event": "eval", "epoch": epoch, "global_step": global_step, "val_loss": val_loss}
+                print(record, flush=True)
+                log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                log.flush()
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                break
 
     model.save_pretrained(args.output / "adapter")
     tokenizer.save_pretrained(args.output / "adapter")

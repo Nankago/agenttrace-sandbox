@@ -35,24 +35,39 @@ def repair_val_split(texts: list[str], seed: int, val_ratio: float) -> list[str]
     return shuffled[:val_size]
 
 
-def load_model(model_path: str, adapter_path: str | None, device: torch.device):
+def load_model(model_path: str, adapter_path: str | None, device: torch.device, device_map: str | None):
     tokenizer = AutoTokenizer.from_pretrained(adapter_path or model_path, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    model_kwargs: dict[str, Any] = {
+        "torch_dtype": torch.bfloat16 if device.type == "cuda" else torch.float32,
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+    }
+    if device_map:
+        model_kwargs["device_map"] = device_map
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
-        torch_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-        trust_remote_code=True,
+        **model_kwargs,
     )
     if adapter_path:
         model = PeftModel.from_pretrained(model, adapter_path)
-    model.to(device)
+    if not device_map:
+        model.to(device)
     model.eval()
     return model, tokenizer
 
 
+def model_input_device(model, fallback: torch.device) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return fallback
+
+
 def repair_loss(model, tokenizer, texts: list[str], device: torch.device, max_length: int) -> float:
     losses = []
+    input_device = model_input_device(model, device)
     with torch.no_grad():
         for text in texts:
             encoded = tokenizer(
@@ -64,7 +79,7 @@ def repair_loss(model, tokenizer, texts: list[str], device: torch.device, max_le
             )
             if encoded["input_ids"].shape[1] < 32:
                 continue
-            batch = {key: value.to(device) for key, value in encoded.items()}
+            batch = {key: value.to(input_device) for key, value in encoded.items()}
             batch["labels"] = batch["input_ids"].clone()
             loss = model(**batch).loss
             losses.append(float(loss.detach().cpu()))
@@ -72,7 +87,8 @@ def repair_loss(model, tokenizer, texts: list[str], device: torch.device, max_le
 
 
 def generate_completion(model, tokenizer, prompt: str, device: torch.device, max_new_tokens: int) -> str:
-    inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(device)
+    inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(model_input_device(model, device))
+    prompt_length = inputs["input_ids"].shape[1]
     with torch.no_grad():
         output = model.generate(
             **inputs,
@@ -81,8 +97,8 @@ def generate_completion(model, tokenizer, prompt: str, device: torch.device, max
             pad_token_id=tokenizer.eos_token_id,
             eos_token_id=tokenizer.eos_token_id,
         )
-    decoded = tokenizer.decode(output[0], skip_special_tokens=True)
-    return decoded[len(prompt) :] if decoded.startswith(prompt) else decoded
+    generated = output[0][prompt_length:]
+    return tokenizer.decode(generated, skip_special_tokens=True)
 
 
 def extract_code(text: str) -> str:
@@ -97,7 +113,13 @@ def extract_code(text: str) -> str:
     code = text.replace("\r\n", "\n")
     definition = re.search(r"(?m)^\s*(def|class)\s+\w+\s*[\(:]", code)
     if definition:
-        code = code[definition.start() :]
+        prefix = code[: definition.start()]
+        imports = [
+            line
+            for line in prefix.splitlines()
+            if re.match(r"^\s*(from\s+\S+\s+import\s+.+|import\s+.+)\s*$", line)
+        ]
+        code = "\n".join(imports + [code[definition.start() :]])
     else:
         code = "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("#"))
 
@@ -107,6 +129,14 @@ def extract_code(text: str) -> str:
         if index > 0:
             code = code[:index]
     return textwrap.dedent(code).strip()
+
+
+def extract_imports(text: str) -> list[str]:
+    return [
+        line
+        for line in text.replace("\r\n", "\n").splitlines()
+        if re.match(r"^\s*(from\s+\S+\s+import\s+.+|import\s+.+)\s*$", line)
+    ]
 
 
 def run_python_check(code: str, timeout: int, tmp_dir: Path, name: str) -> tuple[bool, str]:
@@ -146,18 +176,63 @@ def append_jsonl(path: Path, row: dict[str, Any]) -> None:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def eval_humaneval(model, tokenizer, rows: list[dict[str, Any]], device: torch.device, output: Path, tmp_dir: Path, limit: int | None, max_new_tokens: int, timeout: int) -> dict[str, Any]:
+def humaneval_chat_prompt(tokenizer, row: dict[str, Any]) -> str:
+    messages = [
+        {"role": "system", "content": "You are an expert Python programmer. Output code only."},
+        {
+            "role": "user",
+            "content": (
+                "Complete the following Python function. Return the complete executable Python code, "
+                "including the function definition, with no explanation.\n\n"
+                f"{row.get('prompt', '')}"
+            ),
+        },
+    ]
+    try:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+
+def eval_humaneval(
+    model,
+    tokenizer,
+    rows: list[dict[str, Any]],
+    device: torch.device,
+    output: Path,
+    tmp_dir: Path,
+    limit: int | None,
+    max_new_tokens: int,
+    timeout: int,
+    prompt_style: str,
+) -> dict[str, Any]:
     done = completed_ids(output)
     selected = rows[:limit] if limit else rows
     for index, row in enumerate(selected, 1):
         task_id = str(row["task_id"])
         if task_id in done:
             continue
-        prompt = str(row["prompt"])
-        completion = generate_completion(model, tokenizer, prompt, device, max_new_tokens)
-        program = prompt + completion + "\n" + str(row["test"]) + f"\ncheck({row['entry_point']})\n"
+        if prompt_style == "chat":
+            prompt = humaneval_chat_prompt(tokenizer, row)
+            completion = generate_completion(model, tokenizer, prompt, device, max_new_tokens)
+            code = extract_code(completion)
+            prompt_imports = "\n".join(extract_imports(str(row.get("prompt", ""))))
+            program = f"{prompt_imports}\n{code}\n\n{row['test']}\ncheck({row['entry_point']})\n"
+        else:
+            prompt = str(row["prompt"])
+            completion = generate_completion(model, tokenizer, prompt, device, max_new_tokens)
+            code = ""
+            program = prompt + completion + "\n" + str(row["test"]) + f"\ncheck({row['entry_point']})\n"
         ok, error = run_python_check(program, timeout, tmp_dir, f"humaneval_{task_id}")
-        append_jsonl(output, {"task_id": task_id, "ok": ok, "error": error, "completion": completion[:4000]})
+        row_out = {"task_id": task_id, "ok": ok, "error": error, "completion": completion[:4000]}
+        if prompt_style == "chat":
+            row_out["code"] = code[:4000]
+        append_jsonl(output, row_out)
         print({"bench": "humaneval", "index": index, "task_id": task_id, "ok": ok}, flush=True)
     records = read_jsonl(output)
     total = len([row for row in records if row.get("task_id")])
@@ -225,12 +300,15 @@ def eval_mbpp(
 
 def eval_one_model(name: str, model_path: str, adapter_path: str | None, args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
     started = time.time()
-    model, tokenizer = load_model(model_path, adapter_path, device)
+    model, tokenizer = load_model(model_path, adapter_path, device, args.device_map)
     model_dir = args.output / name
     model_dir.mkdir(parents=True, exist_ok=True)
 
-    repair_texts = repair_val_split(load_repair_texts(args.repair_corpus), args.seed, args.val_ratio)
-    repair = {"val_loss": repair_loss(model, tokenizer, repair_texts, device, args.max_length), "examples": len(repair_texts)}
+    if args.skip_repair_loss:
+        repair = {"skipped": True}
+    else:
+        repair_texts = repair_val_split(load_repair_texts(args.repair_corpus), args.seed, args.val_ratio)
+        repair = {"val_loss": repair_loss(model, tokenizer, repair_texts, device, args.max_length), "examples": len(repair_texts)}
     print({"model": name, "repair": repair}, flush=True)
 
     humaneval_rows = select_shard(read_jsonl(args.humaneval), args.shard_index, args.num_shards)
@@ -250,6 +328,7 @@ def eval_one_model(name: str, model_path: str, adapter_path: str | None, args: a
             args.humaneval_limit,
             args.max_new_tokens,
             args.timeout,
+            args.humaneval_prompt_style,
         )
     if args.skip_mbpp:
         mbpp = {"skipped": True}
@@ -291,7 +370,7 @@ def select_shard(rows: list[dict[str, Any]], shard_index: int, num_shards: int) 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
-    parser.add_argument("--adapter", required=True)
+    parser.add_argument("--adapter")
     parser.add_argument("--repair-corpus", required=True, type=Path)
     parser.add_argument("--humaneval", required=True, type=Path)
     parser.add_argument("--mbpp", required=True, type=Path)
@@ -307,8 +386,11 @@ def main() -> None:
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--mbpp-prompt-style", choices=["raw", "chat"], default="raw")
+    parser.add_argument("--humaneval-prompt-style", choices=["raw", "chat"], default="raw")
     parser.add_argument("--skip-humaneval", action="store_true")
     parser.add_argument("--skip-mbpp", action="store_true")
+    parser.add_argument("--skip-repair-loss", action="store_true")
+    parser.add_argument("--device-map", help='Optional transformers device_map, e.g. "auto" for multi-GPU inference.')
     args = parser.parse_args()
     if args.shard_index < 0 or args.shard_index >= args.num_shards:
         raise ValueError("--shard-index must be in [0, --num-shards)")
